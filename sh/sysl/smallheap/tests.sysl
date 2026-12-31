@@ -144,6 +144,9 @@ churn()
         else
             size[i] = r.next(300)
             at[i] = made(size[i], i)
+
+    for i in 0..<4000usize
+        if at[i] != null then pool_free(at[i], size[i], 8)
 end churn
 
 @test("a peak reached again and again takes no more memory than the first time")
@@ -558,6 +561,7 @@ no_room_for_a_chunk()
     pool_free(a, 256, 8)
     pool_free(b, 256, 8)
     assert(pool_alloc(256, 8) == b)
+    pool_free(b, 256, 8)
 
 @test("the program's own boxes, strings and buffers come from the pair")
 the_programs_pair()
