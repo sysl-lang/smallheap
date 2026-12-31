@@ -57,8 +57,8 @@ macOS and 64-bit Linux, on aarch64 and x86-64; the manifest refuses other target
 program, a `build-c` archive and a `--shared` library; `sh host/run.sh` links both kinds into a C
 program with threads of its own.
 
-**The tests and the numbers here are from macOS on Apple silicon.** For the two Linux targets and for
-x86-64 macOS, 0.1.0 has been compiled and not run.
+The tests pass on macOS (Apple silicon) and on Linux (Ubuntu 24.04, aarch64, and x86-64 under
+Rosetta). For x86-64 macOS, 0.1.0 has been compiled and not run. The numbers below are from macOS.
 
 ## Benchmarks
 

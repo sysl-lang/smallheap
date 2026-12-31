@@ -409,6 +409,10 @@ private use_late(n: *Atomic[int])
 
 @test("a thread may allocate and free after its heap is gone")
 after_the_end()
+#if sanitize_thread && linux
+    skip("ThreadSanitizer on Linux stops at a destructor that runs again, which this test's own do")
+#endif
+
     assert_eq(t_key_create(&early_key, &at_the_end), 0)
     pool_free(pool_alloc(32, 8), 32, 8)
     assert_eq(t_key_create(&late_key, &at_the_end), 0)

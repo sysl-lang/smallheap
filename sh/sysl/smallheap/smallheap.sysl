@@ -174,11 +174,17 @@ private take_rest() -> *Rest
  * thread-local storage cannot say so, because Darwin may free that and start it afresh while other
  * destructors still run. What the thread allocates or frees from here on goes straight to the
  * shared lists. The system calls this again for as long as the key is set, up to a fixed count.
+ *
+ * ThreadSanitizer on Linux forgets a thread before the last of those calls and stops the program at any
+ * code it instrumented that runs later, C's included, so there the key is left empty. A thread that
+ * allocates after this is then given a second heap, and `leave` runs for that one too.
  */
 private leave(arg: *u8) -> unit
     val h = ptr_cast[*Heap](arg)
 
+#if !(sanitize_thread && linux)
     c_setspecific(Key(key.load() - 1), ptr_cast(&nobody))
+#endif
 
     // Called again. Darwin would lay the thread-local storage down afresh for a write to it here, and
     // after the last call nothing frees that.
