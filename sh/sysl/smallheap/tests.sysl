@@ -1,0 +1,486 @@
+module sh.sysl.smallheap
+@tests
+
+import sysl.raw.ptr_cast
+import sysl.sync.Atomic
+import sysl.testing.*
+import sysl.threads.{Thread, spawn, yield_now}
+
+// These call the pool itself rather than the program's pair, so that a run under AddressSanitizer,
+// whose pair is libc's, tests the same code as any other.
+
+private extern "pthread_key_create" t_key_create(k: *usize, end: *extern(*u8) -> unit) -> int
+private extern "pthread_setspecific" t_setspecific(k: usize, v: *const u8) -> int
+private extern "fork" t_fork() -> int
+private extern "waitpid" t_waitpid(pid: int, state: *int, options: int) -> int
+private extern "_exit" t_exit(code: int) -> unit
+private extern "alarm" t_alarm(seconds: uint) -> uint
+
+/** Marks every byte of a block as `tag`'s. */
+private mark(p: *u8, size: usize, tag: usize)
+    for i in 0..<size
+        p[i] = u8.wrap(tag * 31 + i)
+
+/** Whether every byte is still what `mark` wrote: false if another holder was handed any of it. */
+private marked(p: *u8, size: usize, tag: usize) -> bool
+    for i in 0..<size
+        if p[i] != u8.wrap(tag * 31 + i) then return false
+    true
+
+/** A block the pool made, marked. */
+private made(size: usize, tag: usize) -> *u8
+    val p = pool_alloc(size, 16)
+
+    assert(p != null)
+    assert_eq(usize(p) % 16, 0)
+    mark(p, size, tag)
+    p
+
+private struct Rng
+    s: u64
+
+    next(*self, n: usize) -> usize
+        self.s ^= self.s << 13
+        self.s ^= self.s >> 7
+        self.s ^= self.s << 17
+        usize(self.s % u64(n))
+
+@test("every size from nothing to past the largest is its own, on its boundary")
+every_size()
+    var at: [600]*u8 = [null; 600]
+
+    for round in 0..<3
+        for n in 0..<600usize
+            at[n] = made(n, n + round)
+
+        for n in 0..<600usize
+            assert(marked(at[n], n, n + round), s"a block of $n bytes was written by another")
+            pool_free(at[n], n, 16)
+end every_size
+
+@test("two blocks of no bytes are two addresses")
+no_bytes()
+    val a = pool_alloc(0, 8)
+    val b = pool_alloc(0, 8)
+
+    assert(a != null && b != null && a != b)
+    pool_free(a, 0, 8)
+    pool_free(b, 0, 8)
+
+@test("a class holds its whole size: neighbours at each edge do not overlap")
+class_edges()
+    var at: [64]*u8 = [null; 64]
+
+    for c in 1..16usize
+        for d in 0..<3usize
+            val size = c * 16 + d - 1
+
+            for i in 0..<64usize
+                at[i] = made(size, i)
+
+            for i in 0..<64usize
+                assert(marked(at[i], size, i), s"blocks of $size bytes overlap")
+
+            for i in 0..<64usize
+                pool_free(at[i], size, 16)
+end class_edges
+
+@test("a block given back is the next one of its class handed out")
+last_in_first_out()
+    val a = pool_alloc(40, 8)
+
+    pool_free(a, 40, 8)
+
+    val b = pool_alloc(33, 8)
+
+    assert(a == b)
+    pool_free(b, 33, 8)
+
+@test("a wide boundary is honoured at small and large sizes")
+boundaries()
+    var align: usize = 1
+
+    while align <= 65536
+        for size in [0usize, 1, 16, 48, 255, 256, 257, 5000]
+            val p = pool_alloc(size, align)
+            val q = pool_alloc(size, align)
+
+            assert(p != null && q != null && p != q)
+            assert_eq(usize(p) % align, 0)
+            assert_eq(usize(q) % align, 0)
+            mark(p, size, 1)
+            mark(q, size, 2)
+            assert(marked(p, size, 1) && marked(q, size, 2))
+            pool_free(p, size, align)
+            pool_free(q, size, align)
+
+        align *= 2
+end boundaries
+
+@test("a block too large for the pool is libc's and takes nothing from the pool")
+large_blocks()
+    val before = held()
+    val p = made(257, 1)
+    val q = made(1048576, 2)
+
+    assert(marked(p, 257, 1) && marked(q, 1048576, 2))
+    pool_free(p, 257, 16)
+    pool_free(q, 1048576, 16)
+    assert_eq(held(), before)
+
+@test("no block is handed out while it is live, over many sizes and orders")
+churn()
+    var at: [4000]*u8 = [null; 4000]
+    var size: [4000]usize = [0; 4000]
+    var r = Rng(88172645463325252)
+
+    for step in 0..<400000usize
+        val i = r.next(4000)
+
+        if at[i] != null
+            assert(marked(at[i], size[i], i), "a live block was written by another holder")
+            pool_free(at[i], size[i], 8)
+            at[i] = null
+        else
+            size[i] = r.next(300)
+            at[i] = made(size[i], i)
+end churn
+
+@test("a peak reached again and again takes no more memory than the first time")
+a_peak_repeated()
+    var at: [20000]*u8 = [null; 20000]
+    var first: usize = 0
+
+    for round in 0..<20
+        for i in 0..<20000usize
+            at[i] = pool_alloc(48, 8)
+        for i in 0..<20000usize
+            pool_free(at[i], 48, 8)
+        if round == 0 then first = held()
+
+    assert_eq(held(), first)
+    // 960,000 bytes live at once, and the chunk being cut.
+    assert(first <= 20000 * 48 + 2 * CHUNK, s"held $first")
+end a_peak_repeated
+
+@test("the end of a chunk too short for one size serves a smaller")
+chunk_ends()
+    // A chunk is not a whole number of 240-byte blocks. Were its end dropped, or a block cut past
+    // it, the marks or the total would say so.
+    var at: [3000]*u8 = [null; 3000]
+
+    for i in 0..<3000usize
+        at[i] = made(240, i)
+    for i in 0..<3000usize
+        assert(marked(at[i], 240, i))
+        pool_free(at[i], 240, 16)
+
+    assert(held() <= 3000 * 240 + 2 * CHUNK, s"held ${held()}")
+
+    // 11 full chunks end in 16 bytes each.
+    val before = held()
+    val p = pool_alloc(16, 8)
+
+    assert_eq(held(), before)
+    pool_free(p, 16, 8)
+end chunk_ends
+
+// -- threads --------------------------------------------------------------------------------------
+
+private struct Ring
+    slots: [64]Atomic[usize]
+    count: usize
+    good: Atomic[int]
+
+private var ring: Ring = Ring([Atomic(0); 64], 300000, Atomic(1))
+
+private produce(r: *Ring)
+    for i in 0..<r.count
+        val slot = &r.slots[i % 64]
+        val p = made(48, i)
+
+        while slot.load() != 0
+            yield_now()
+        slot.store(usize(p))
+
+private consume(r: *Ring)
+    for i in 0..<r.count
+        val slot = &r.slots[i % 64]
+
+        while slot.load() == 0
+            yield_now()
+
+        val p: *u8 = ptr_cast(slot.load())
+
+        slot.store(0)
+        if !marked(p, 48, i) then r.good.store(0)
+        pool_free(p, 48, 8)
+end consume
+
+@test("one thread that only allocates and one that only frees do not grow")
+producer_and_consumer()
+    val a = spawn(&produce, &ring).unwrap()
+    val b = spawn(&consume, &ring).unwrap()
+
+    assert(a.join() && b.join())
+    assert_eq(ring.good.load(), 1)
+    // 14.4 MB passed through; at most 64 blocks and a few batches were ever live or listed.
+    assert(held() <= 3 * CHUNK, s"held ${held()}")
+
+private struct Table
+    slots: [512]Atomic[usize]
+    steps: usize
+    seed: Atomic[usize]
+    good: Atomic[int]
+
+private var table: Table = Table([Atomic(0); 512], 60000, Atomic(0), Atomic(1))
+
+// The size and the tag travel in the block, in its first two words; the rest is marked.
+private swap_blocks(t: *Table)
+    val id = t.seed.add(1) + 1
+    var r = Rng(u64(id) * 1181783497276652981 + 1)
+
+    for step in 0..<t.steps
+        val size = 16 + r.next(285)
+        val p = pool_alloc(size, 8)
+        val head: *usize = ptr_cast(p)
+
+        head[0] = size
+        head[1] = id +% step
+        mark(ptr_cast(usize(p) + 16), size - 16, head[1])
+
+        val old = t.slots[r.next(512)].swap(usize(p))
+
+        if old != 0 && !drop_block(old) then t.good.store(0)
+end swap_blocks
+
+private drop_block(at: usize) -> bool
+    val head: *usize = ptr_cast(at)
+    val size = head[0]
+    val good = size >= 16 && size <= 300 && marked(ptr_cast(at + 16), size - 16, head[1])
+
+    if good then pool_free(ptr_cast(at), size, 8)
+    good
+
+@test("eight threads freeing each other's blocks never share a live one")
+eight_threads()
+    val t = &table
+    var all: [8]Thread
+
+    for i in 0..<8
+        all[i] = spawn(&swap_blocks, t).unwrap()
+    for i in 0..<8
+        assert(all[i].join())
+
+    assert_eq(t.good.load(), 1)
+
+    for i in 0..<512
+        val left = t.slots[i].load()
+
+        assert(left == 0 || drop_block(left))
+
+    // Per class: a cut each and two batches a thread, and the table's own.
+    assert(held() <= 8 * 17 * 3 * BATCH, s"held ${held()}")
+end eight_threads
+
+private var bad: Atomic[int] = Atomic(0)
+
+private one_of_each(bad: *Atomic[int])
+    for round in 0..<2
+        var at: [257]*u8 = [null; 257]
+
+        for n in 0..256usize
+            at[n] = made(n, n)
+        for n in 0..256usize
+            if !marked(at[n], n, n) then bad.store(1)
+            pool_free(at[n], n, 8)
+
+@test("a thread that ends leaves its lists and its chunk to the next")
+threads_that_end()
+    assert(spawn(&one_of_each, &bad).unwrap().join())
+
+    val first = held()
+
+    for _ in 0..<500
+        assert(spawn(&one_of_each, &bad).unwrap().join())
+
+    assert_eq(bad.load(), 0)
+    // The second thread may cut what the first left uncut, and nothing after it needs more.
+    assert(held() <= first + CHUNK, s"held $first after one thread and ${held()} after 501")
+
+private var out: Atomic[usize] = Atomic(0)
+
+private take_one(out: *Atomic[usize]) = out.store(usize(pool_alloc(64, 8)))
+
+@test("a block made by a thread that has ended is freed by another, and used again")
+outlives_its_thread()
+    for _ in 0..<300
+        assert(spawn(&take_one, &out).unwrap().join())
+        pool_free(ptr_cast(out.load()), 64, 8)
+
+    // Each thread took one block. A chunk dropped with its thread would make this 300 chunks.
+    assert(held() <= 2 * CHUNK, s"held ${held()}")
+
+// A key's destructor that allocates and frees, and asks to be run again until the system stops.
+private var late_key: Atomic[usize] = Atomic(0)
+private var late_runs: Atomic[int] = Atomic(0)
+
+private late(arg: *u8) -> unit
+    var at: [100]*u8 = [null; 100]
+
+    for i in 0..<100usize
+        at[i] = made(80, i)
+    for i in 0..<100usize
+        if !marked(at[i], 80, i) then late_runs.store(-100000)
+        pool_free(at[i], 80, 8)
+
+    pool_free(ptr_cast(usize(arg)), 32, 8)
+    late_runs.add(1)
+    t_setspecific(late_key.load(), pool_alloc(32, 8))
+end late
+
+private with_late(n: *Atomic[int])
+    t_setspecific(late_key.load(), pool_alloc(32, 8))
+
+@test("a thread may allocate and free after its heap is gone")
+after_the_end()
+    var k: usize = 0
+
+    assert_eq(t_key_create(&k, &late), 0)
+    late_key.store(k)
+
+    for _ in 0..<300
+        assert(spawn(&with_late, &late_runs).unwrap().join())
+
+    assert(late_runs.load() >= 300, s"ran ${late_runs.load()}")
+    // The last run's 32 bytes are leaked by the test itself.
+    assert(held() <= 3 * CHUNK, s"held ${held()}")
+end after_the_end
+
+private struct Busy
+    stop: Atomic[int]
+
+private var busy: Busy = Busy(Atomic(0))
+
+private keep_busy(b: *Busy)
+    var at: [900]*u8 = [null; 900]
+
+    while b.stop.load() == 0
+        for i in 0..<900usize
+            at[i] = pool_alloc(200, 8)
+        for i in 0..<900usize
+            pool_free(at[i], 200, 8)
+
+@test("a child forked while other threads use the shared lists can use them")
+forked()
+#if sanitize_thread
+    skip("ThreadSanitizer does not support a fork of a process with threads")
+#endif
+
+    var all: [4]Thread
+
+    for i in 0..<4
+        all[i] = spawn(&keep_busy, &busy).unwrap()
+
+    for _ in 0..<200
+        val child = t_fork()
+
+        if child == 0
+            var at: [900]*u8 = [null; 900]
+            var code = 7
+
+            // A lock left held stops the child here, and the alarm ends it.
+            t_alarm(10)
+            for _ in 0..<3
+                for i in 0..<900usize
+                    at[i] = pool_alloc(200, 8)
+                    mark(at[i], 200, i)
+                for i in 0..<900usize
+                    if !marked(at[i], 200, i) then code = 3
+                    pool_free(at[i], 200, 8)
+            t_exit(code)
+        end if
+
+        var left = 0
+
+        assert(child > 0)
+        assert_eq(t_waitpid(child, &left, 0), child)
+        assert_eq(left, 7 * 256)
+    end for
+
+    busy.stop.store(1)
+    for i in 0..<4
+        assert(all[i].join())
+end forked
+
+// -- no memory ------------------------------------------------------------------------------------
+
+private nothing(n: usize) -> *u8 = null
+private extern "malloc" t_malloc(n: usize) -> *u8
+private no_chunk(n: usize) -> *u8 = if n > 256 then null else t_malloc(n)
+
+// A call, so that the optimizer cannot leave out an allocation whose block is only compared.
+@noinline
+private huge() -> *u8 = pool_alloc(usize::Max - 64, 8)
+
+@test("out of memory answers null, and what was freed before is still handed out")
+out_of_memory()
+    val a = made(100, 1)
+    val was = source
+
+    source = &nothing
+    assert(huge() == null)
+
+    var n = 0
+    var list: *Block = null
+
+    // What is left of the chunk still serves, and then there is nothing.
+    loop
+        val p = pool_alloc(100, 8)
+
+        if p == null then break
+
+        val b: *Block = ptr_cast(p)
+
+        b.next = list
+        list = b
+        n += 1
+        assert(usize(n) <= CHUNK / 112)
+
+    assert(marked(a, 100, 1))
+    pool_free(a, 100, 8)
+    assert(pool_alloc(100, 8) == a)
+    assert(pool_alloc(100, 8) == null)
+
+    source = was
+    assert(pool_alloc(100, 8) != null)
+end out_of_memory
+
+@test("where there is memory for a block and not for a chunk, there is a block")
+no_room_for_a_chunk()
+    source = &no_chunk
+
+    val before = held()
+    val a = made(256, 1)
+    val b = made(256, 2)
+
+    assert(marked(a, 256, 1) && marked(b, 256, 2))
+    assert(held() <= before + 512)
+    pool_free(a, 256, 8)
+    pool_free(b, 256, 8)
+    assert(pool_alloc(256, 8) == b)
+
+@test("the program's own boxes, strings and buffers come from the pair")
+the_programs_pair()
+    val before = held()
+    var text = ""
+
+    for i in 0..<200
+        text += s"$i,"
+
+    assert(text.starts_with("0,1,2,3,"))
+#if sanitize_address
+    assert_eq(held(), before)
+#else
+    assert(held() > 0)
+#endif

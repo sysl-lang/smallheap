@@ -1,0 +1,31 @@
+// A faster heap for programs that make many small boxes.
+//
+// This is the block a *consumer* writes to reach this package:
+//
+//     dependencies {
+//       smallheap { git = "github.com/sysl-lang/smallheap", version = "0.1.0" }
+//     }
+
+package {
+  name    = "smallheap"
+  version = "0.1.0"
+
+  // The compiler this was written against: `free` has been told a block's size and boundary since
+  // before this, and the free lists here depend on it.
+  sysl = "0.26.1"
+
+  // pthread keys, `posix_memalign`, and one lock from each system's C library.
+  only_targets = ["aarch64-macos", "x86_64-macos", "aarch64-linux", "x86_64-linux"]
+}
+
+// The pair is the whole program's, not this package's: every box, string and buffer the program
+// makes comes from here, whichever module made it.
+allocator {
+  alloc = "smallheap_alloc"
+  free  = "smallheap_free"
+}
+
+requires {
+  os   = true
+  libc = true
+}

@@ -1,0 +1,473 @@
+/** A heap for programs that make many small boxes.
+ *
+ * A block of up to 256 bytes comes from a free list of the calling thread's own, one list for each
+ * sixteen bytes of size, so taking one and giving it back is a few instructions with no lock and no
+ * call. A larger block, or one on a boundary past sixteen, is libc's.
+ *
+ * **Blocks belong to nobody.** A block carries no header and no owner, so the thread that frees one
+ * simply keeps it for its own next allocation. That is what makes a free on another thread as cheap
+ * as any other. Lists that would grow past a limit move to a list all threads share, one whole
+ * batch at a time, and a thread whose list is empty takes a batch from there before it asks libc
+ * for more.
+ *
+ * Memory cut into small blocks is kept for reuse and never returned to the system.
+ */
+module sh.sysl.smallheap
+@no_alloc
+@requires(os, libc)
+
+import sysl.raw.ptr_cast
+import sysl.sync.{Atomic, Relaxed}
+
+private extern "malloc" c_malloc(n: usize) -> *u8
+private extern "free" c_free(p: *u8)
+private extern "posix_memalign" c_memalign(out: **u8, align: usize, size: usize) -> int
+
+// The largest block a list holds, the distance between two sizes, and the boundary every block is on.
+private[smallheap] const LARGEST: usize = 256
+private[smallheap] const STEP: usize = 16
+
+// Index 0 is a block of no bytes, which still needs an address of its own; it is sixteen bytes long.
+private[smallheap] const CLASSES: usize = 17
+
+// What is asked of libc at a time, what is cut from it at a time, and the bytes in a full list.
+private[smallheap] const CHUNK: usize = 65536
+private const CUT: usize = 4096
+private[smallheap] const BATCH: usize = 8192
+
+/** A free block: the list runs through the blocks themselves. */
+private[smallheap] struct Block
+    next: *Block
+    // Read only in the first block of a batch on a shared list: the batch behind it.
+    batch: *Block
+
+/** What is left of a chunk whose thread has ended, written in its own first bytes. */
+private struct Rest
+    next: *Rest
+    stop: usize
+
+/** One size's free blocks on one thread.
+ *
+ * `room` is how many more frees `head` takes before it is a full batch. It never says there is more
+ * room than there is: a list that is shorter than `room` implies is only moved on early.
+ */
+private[smallheap] struct Bin
+    head: *Block
+    room: usize
+    // A whole batch held back, so that a thread working at the edge of one does not go to the shared
+    // list on every call. Null or full.
+    spare: *Block
+
+/** A thread's lists, and the part of its chunk not yet cut into blocks.
+ *
+ * It is libc's block rather than thread-local storage, because a thread's end hands it to `leave`
+ * after the thread-local storage may already be gone.
+ */
+private[smallheap] struct Heap
+    bins: [CLASSES]Bin
+    at: usize
+    stop: usize
+
+// The heap of a thread that has none. Every list in it is empty and has no room, so the first
+// allocation or free of a thread leaves the short path, and nothing ever writes here.
+private var nobody: Heap = Heap([Bin(null, 0, null); CLASSES], 0, 0)
+
+@thread_local private var mine: *Heap = &nobody
+
+// How deep this thread is in `fork`'s handlers, which may have been registered more than once.
+@thread_local private var forking: int = 0
+
+// -- what all threads share -----------------------------------------------------------------------
+
+// The batches of each size, each a list of blocks joined to the next by `batch`. Written under the
+// lock; read without it only to see that one is empty.
+private var full: [CLASSES]Atomic[usize] = [Atomic(0); CLASSES]
+
+// The uncut ends of chunks whose threads have ended. Written and read as `full` is.
+private var rests: Atomic[usize] = Atomic(0)
+
+private var taken: Atomic[usize] = Atomic(0)
+
+// The pthread key that runs `leave`, plus one, so that zero says there is none yet.
+private var key: Atomic[usize] = Atomic(0)
+
+// Where chunks come from: `malloc`, except in the tests of what happens when it answers null.
+private[smallheap] var source: *extern(usize) -> *u8 = &c_malloc
+
+#if macos
+// An `os_unfair_lock`, which hands the waiter's priority to the holder. A zero is an open one.
+private var lock_word: u32 = 0
+
+private extern "os_unfair_lock_lock" c_lock(l: *u32)
+private extern "os_unfair_lock_unlock" c_unlock(l: *u32)
+
+private acquire() = c_lock(&lock_word)
+private release() = c_unlock(&lock_word)
+private reopen() = lock_word = 0
+
+private type Key = usize
+#else
+// A `pthread_mutex_t`, whose static initializer is all zeros under glibc and musl: 40 bytes, 48
+// under glibc on aarch64.
+private var lock_words: [8]u64 = [0; 8]
+
+private extern "pthread_mutex_lock" c_lock(l: *u64) -> int
+private extern "pthread_mutex_unlock" c_unlock(l: *u64) -> int
+
+private acquire()
+    c_lock(&lock_words[0])
+
+private release()
+    c_unlock(&lock_words[0])
+
+private reopen() = lock_words = [0; 8]
+
+private type Key = u32
+#endif
+
+private extern "pthread_key_create" c_key_create(k: *Key, end: *extern(*u8) -> unit) -> int
+private extern "pthread_key_delete" c_key_delete(k: Key) -> int
+private extern "pthread_setspecific" c_setspecific(k: Key, v: *const u8) -> int
+private extern "pthread_getspecific" c_getspecific(k: Key) -> *u8
+private extern "pthread_atfork" c_atfork(before: *extern() -> unit, parent: *extern() -> unit,
+                                         child: *extern() -> unit) -> int
+
+/** Puts a batch on the shared list. The caller holds the lock. */
+private put_batch(c: usize, b: *Block)
+    b.batch = ptr_cast[*Block](full[c].load(Relaxed))
+    full[c].store(usize(b), Relaxed)
+
+private share_batch(c: usize, b: *Block)
+    acquire()
+    put_batch(c, b)
+    release()
+
+/** Takes a batch from the shared list, or null. */
+private take_batch(c: usize) -> *Block
+    if full[c].load(Relaxed) == 0 then return null
+
+    acquire()
+
+    val b = ptr_cast[*Block](full[c].load(Relaxed))
+
+    if b != null then full[c].store(usize(b.batch), Relaxed)
+    release()
+    b
+
+/** Takes the uncut end of an ended thread's chunk, or null. */
+private take_rest() -> *Rest
+    if rests.load(Relaxed) == 0 then return null
+
+    acquire()
+
+    val r = ptr_cast[*Rest](rests.load(Relaxed))
+
+    if r != null then rests.store(usize(r.next), Relaxed)
+    release()
+    r
+
+// -- threads and forks ----------------------------------------------------------------------------
+
+/** A thread's end: everything it held goes to the shared lists.
+ *
+ * It leaves the key naming `nobody`, which is how `join` knows that this thread has ended: its
+ * thread-local storage cannot say so, because Darwin may free that and start it afresh while other
+ * destructors still run. What the thread allocates or frees from here on goes straight to the
+ * shared lists. The system calls this again for as long as the key is set, up to a fixed count.
+ */
+private leave(arg: *u8) -> unit
+    val h = ptr_cast[*Heap](arg)
+
+    c_setspecific(Key(key.load() - 1), ptr_cast(&nobody))
+    mine = &nobody
+    if h == &nobody then return
+
+    acquire()
+
+    for c in 0..<CLASSES
+        val bin = &h.bins[c]
+
+        if bin.head != null then put_batch(c, bin.head)
+        if bin.spare != null then put_batch(c, bin.spare)
+
+    if h.at < h.stop
+        val r = ptr_cast[*Rest](h.at)
+
+        r.next = ptr_cast[*Rest](rests.load(Relaxed))
+        r.stop = h.stop
+        rests.store(usize(r), Relaxed)
+
+    release()
+    c_free(arg)
+end leave
+
+// The lock is held across a `fork`, so the child's copy of the shared lists is a whole one.
+private before_fork() -> unit
+    if forking == 0 then acquire()
+    forking += 1
+
+private after_fork() -> unit
+    forking -= 1
+    if forking == 0 then release()
+
+// The child has one thread, which is not the one the lock's owner field names.
+private in_child() -> unit
+    forking = 0
+    reopen()
+
+/** The key whose destructor is `leave`, made by whichever thread asks first; plus one, or zero where
+ * the system has no key to give.
+ *
+ * Two threads may both get here, and neither waits: each registers, one key is kept. The handlers
+ * for `fork` are registered before the key is published, so no heap exists without them.
+ */
+private end_key() -> usize
+    val known = key.load()
+
+    if known != 0 then return known
+
+    var k: Key = 0
+
+    if c_atfork(&before_fork, &after_fork, &in_child) != 0 then return 0
+    if c_key_create(&k, &leave) != 0 then return 0
+
+    val first = key.cas(0, usize(k) + 1)
+
+    if first == 0 then return usize(k) + 1
+    c_key_delete(k)
+    first
+end end_key
+
+/** Gives the calling thread a heap; null where it has ended, or no memory or key is left. */
+@noinline
+private join() -> *Heap
+    val k = end_key()
+
+    if k == 0 then return null
+
+    val had = ptr_cast[*Heap](c_getspecific(Key(k - 1)))
+
+    if had == &nobody then return null
+
+    // The thread-local storage was started afresh before `leave` ran.
+    if had != null
+        mine = had
+        return had
+
+    val p = c_malloc(sizeof(Heap))
+
+    if p == null then return null
+
+    val h = ptr_cast[*Heap](p)
+
+    for c in 0..<CLASSES
+        h.bins[c] = Bin(null, BATCH / size_of(c), null)
+
+    h.at = 0
+    h.stop = 0
+
+    if c_setspecific(Key(k - 1), p) != 0
+        c_free(p)
+        return null
+
+    mine = h
+    h
+end join
+
+// -- the lists ------------------------------------------------------------------------------------
+
+@inline(always)
+private class_of(size: usize) -> usize = (size + (STEP - 1)) / STEP
+
+@inline(always)
+private[smallheap] size_of(c: usize) -> usize = if c == 0 then STEP else c * STEP
+
+/** Cuts blocks of class `c` onto its empty list; false where libc has no chunk to give. */
+private cut(h: *Heap, c: usize) -> bool
+    val size = size_of(c)
+
+    while h.stop - h.at < size
+        // The end of the last chunk is too short for this size, and exactly one block of a smaller.
+        if h.at < h.stop
+            val end = h.at
+
+            h.at = h.stop
+            give(ptr_cast(end), h.stop - end)
+
+        val r = take_rest()
+
+        if r != null
+            h.stop = r.stop
+            h.at = usize(r)
+        else
+            val p = source(CHUNK)
+
+            if p == null then return false
+            taken.add(CHUNK, Relaxed)
+            h.at = usize(p)
+            h.stop = h.at + CHUNK
+    end while
+
+    val left = h.stop - h.at
+    val n = (if left < CUT then left else CUT) / size
+    val first = h.at
+    var last = first
+
+    for _ in 1..<n
+        ptr_cast[*Block](last).next = ptr_cast(last + size)
+        last += size
+
+    ptr_cast[*Block](last).next = null
+    h.at = last + size
+    h.bins[c].head = ptr_cast(first)
+    h.bins[c].room = BATCH / size - n
+    true
+end cut
+
+/** One block of class `c` from libc, for a thread with no list to put more on. It joins the pool as
+ * any other does when it is freed.
+ */
+private single(c: usize) -> *u8
+    val size = size_of(c)
+    val p = source(size)
+
+    if p != null then taken.add(size, Relaxed)
+    p
+
+/** The long way: the calling thread's list for `size` is empty. */
+@noinline
+private refill(size: usize) -> *u8
+    val c = class_of(size)
+    var h = mine
+
+    if h == &nobody then h = join()
+
+    if h == null
+        val b = take_batch(c)
+
+        if b == null then return single(c)
+        if b.next != null then share_batch(c, b.next)
+        return ptr_cast(b)
+
+    val bin = &h.bins[c]
+
+    if bin.spare != null
+        bin.head = bin.spare
+        bin.spare = null
+        bin.room = 0
+    else
+        val b = take_batch(c)
+
+        if b != null
+            bin.head = b
+            bin.room = 0
+        else if !cut(h, c)
+            return single(c)
+
+    val b = bin.head
+
+    bin.head = b.next
+    bin.room += 1
+    ptr_cast(b)
+end refill
+
+/** The long way: the calling thread's list for `size` is a full batch. */
+@noinline
+private overflow(p: *u8, size: usize)
+    val c = class_of(size)
+    val b = ptr_cast[*Block](p)
+    var h = mine
+
+    if h == &nobody then h = join()
+
+    if h == null
+        b.next = null
+        share_batch(c, b)
+        return
+
+    val bin = &h.bins[c]
+
+    // A heap made just now has room already.
+    if bin.room == 0
+        if bin.spare != null then share_batch(c, bin.spare)
+        bin.spare = bin.head
+        bin.head = null
+        bin.room = BATCH / size_of(c)
+
+    b.next = bin.head
+    bin.head = b
+    bin.room -= 1
+end overflow
+
+/** A block of at least `size` bytes, no more than `LARGEST`, from the calling thread's lists. */
+@inline(always)
+private[smallheap] take(size: usize) -> *u8
+    val bin = &mine.bins[class_of(size)]
+    val b = bin.head
+
+    if b == null then return refill(size)
+    bin.head = b.next
+    bin.room += 1
+    ptr_cast(b)
+
+/** Puts a block `take` answered for the same `size` on the calling thread's lists. */
+@inline(always)
+private[smallheap] give(p: *u8, size: usize)
+    val bin = &mine.bins[class_of(size)]
+
+    if bin.room == 0
+        overflow(p, size)
+        return
+
+    val b = ptr_cast[*Block](p)
+
+    b.next = bin.head
+    bin.head = b
+    bin.room -= 1
+
+private wide(size: usize, align: usize) -> *u8
+    var p: *u8 = null
+
+    if c_memalign(&p, align, size) == 0 then p else null
+
+@inline(always)
+private[smallheap] from_libc(size: usize, align: usize) -> *u8 =
+    if align <= STEP then c_malloc(size) else wide(size, align)
+
+/** The pool, whatever the build: what `smallheap_alloc` is outside an AddressSanitizer build. */
+@inline(always)
+private[smallheap] pool_alloc(size: usize, align: usize) -> *u8 =
+    if size <= LARGEST && align <= STEP then take(size) else from_libc(size, align)
+
+@inline(always)
+private[smallheap] pool_free(p: *u8, size: usize, align: usize)
+    if size <= LARGEST && align <= STEP then give(p, size) else c_free(p)
+
+// -- the program's pair ---------------------------------------------------------------------------
+
+/** The half of the program's heap that makes a block; the manifest names it. Null where there is no
+ * memory left.
+ *
+ * In a build for AddressSanitizer every block is libc's, so that a use after free is seen.
+ */
+@export("smallheap_alloc")
+alloc(size: usize, align: usize) -> *u8
+#if sanitize_address
+    from_libc(size, align)
+#else
+    pool_alloc(size, align)
+#endif
+
+/** The half of the program's heap that takes a block back; the manifest names it. */
+@export("smallheap_free")
+free(p: *u8, size: usize, align: usize)
+#if sanitize_address
+    c_free(p)
+#else
+    pool_free(p, size, align)
+#endif
+
+/** How many bytes the pool has taken from libc for small blocks. It never falls: they are kept for
+ * reuse. Large blocks are libc's own and are not counted.
+ */
+held() -> usize = taken.load(Relaxed)
