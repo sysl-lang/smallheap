@@ -179,9 +179,11 @@ private leave(arg: *u8) -> unit
     val h = ptr_cast[*Heap](arg)
 
     c_setspecific(Key(key.load() - 1), ptr_cast(&nobody))
-    mine = &nobody
-    if h == &nobody then return
 
+    // Called again. Darwin would lay the thread-local storage down afresh for a write to it here, and
+    // after the last call nothing frees that.
+    if h == &nobody then return
+    mine = &nobody
     acquire()
 
     for c in 0..<CLASSES

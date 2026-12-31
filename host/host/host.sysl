@@ -1,0 +1,23 @@
+// A library a C program links, whose boxes come from the pool: `host/run.sh` builds it both ways.
+module host
+
+import sh.sysl.smallheap
+import sh.sysl.smallheap.held
+
+private enum Tree
+    Leaf(n: long)
+    Fork(a: &Tree, b: &Tree)
+
+private grow(d: int) -> &Tree = if d == 0 then Leaf(1) else Fork(grow(d - 1), grow(d - 1))
+
+private leaves(t: &Tree) -> long = *t match
+    Leaf(n) -> n
+    Fork(a, b) -> leaves(a) + leaves(b)
+
+/** Builds a tree of `2^depth` leaves, counts them and drops it. */
+@export("host_leaves")
+host_leaves(depth: int) -> long = leaves(grow(depth))
+
+/** What the pool has taken from libc. */
+@export("host_held")
+host_held() -> usize = held()

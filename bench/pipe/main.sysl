@@ -1,0 +1,45 @@
+// One thread makes every box and another drops every box: chains of 100 through a channel.
+import sh.sysl.smallheap
+import sysl.threads.{Channel, channel, scope}
+
+struct Node
+    v: long
+    next: Option[&sync Node]
+
+chain(n: int) -> &sync Node
+    var at: &sync Node = Node(0, None)
+
+    for i in 1..<n
+        at = Node(long(i), Some(at))
+
+    at
+
+sum(first: &sync Node) -> long
+    var total = first.v
+    var at = first.next
+
+    loop
+        at match
+            Some(n) ->
+                total += n.v
+                at = n.next
+            None -> return total
+
+main()
+    var slots: [64]Option[&sync Node] = [None; 64]
+    var ch = channel(slots[..])
+    val c = &ch
+    var total: long = 0
+
+    scope((s) ->
+        s.spawn(() ->
+            for _ in 0..<200000
+                c.send(Some(chain(100)))
+            c.close())
+
+        loop
+            c.receive() match
+                Some(Some(first)) -> total += sum(first)
+                _ -> break)
+
+    println(total)

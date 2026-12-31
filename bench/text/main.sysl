@@ -1,0 +1,22 @@
+// Short strings and growing buffers: splits a line, joins the words again, and keeps a table.
+import sh.sysl.smallheap
+import sysl.buf.{Buf, buf}
+import sysl.text.split
+
+main()
+    var total: long = 0
+
+    for i in 0..<300000
+        val line = s"$i the quick brown fox jumps over the lazy dog number ${i * 7}"
+        var words: Buf[string] = buf()
+
+        for w in split(line, " ")
+            words.push(w + "!")
+
+        var joined = ""
+
+        for w in words
+            joined += w
+        total += long(joined.len)
+
+    println(total)

@@ -1,0 +1,45 @@
+// Symbolic differentiation: builds and drops trees of two- and three-word boxes on one thread.
+import sh.sysl.smallheap
+
+enum Expr
+    Num(n: long)
+    Sym(id: int)
+    Sum(a: &Expr, b: &Expr)
+    Prod(a: &Expr, b: &Expr)
+
+build(d: int) -> &Expr =
+    if d == 0 then Sym(0) else if d % 2 == 0 then Sum(build(d - 1), Num(long(d))) else Prod(build(d - 1), Sym(d % 3))
+
+diff(e: &Expr) -> &Expr = *e match
+    Num(_) -> Num(0)
+    Sym(i) -> Num(if i == 0 then 1 else 0)
+    Sum(a, b) -> sum(diff(a), diff(b))
+    Prod(a, b) -> sum(prod(diff(a), b), prod(a, diff(b)))
+
+is_num(e: &Expr, k: long) -> bool = *e match
+    Num(n) -> n == k
+    _ -> false
+
+sum(a: &Expr, b: &Expr) -> &Expr
+    if is_num(a, 0) then return b
+    if is_num(b, 0) then return a
+    Sum(a, b)
+
+prod(a: &Expr, b: &Expr) -> &Expr
+    if is_num(a, 0) || is_num(b, 0) then return Num(0)
+    if is_num(a, 1) then return b
+    if is_num(b, 1) then return a
+    Prod(a, b)
+
+size(e: &Expr) -> long = *e match
+    Sum(a, b) -> 1 + size(a) + size(b)
+    Prod(a, b) -> 1 + size(a) + size(b)
+    _ -> 1
+
+main()
+    var total: long = 0
+
+    for i in 0..<300000
+        total += size(diff(build(30)))
+
+    println(total)

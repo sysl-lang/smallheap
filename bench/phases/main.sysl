@@ -1,0 +1,36 @@
+// The pool's bad case: a peak of one size, dropped, then a peak of another. A list serves one size
+// only, so the first peak's memory is not there for the second.
+import sh.sysl.smallheap
+import sysl.buf.{Buf, buf}
+
+struct Four
+    a: long
+    b: long
+    c: long
+    d: long
+
+struct Eight
+    a: Four
+    b: Four
+
+four(n: long) -> &Four = Four(n, n, n, n)
+eight(n: long) -> &Eight = Eight(Four(n, n, n, n), Four(n, n, n, n))
+
+main()
+    var total: long = 0
+
+    for round in 0..<3
+        var small: Buf[&Four] = buf()
+
+        for i in 0..<1000000
+            small.push(four(long(i)))
+        total += small[round].a
+        small = buf()
+
+        var large: Buf[&Eight] = buf()
+
+        for i in 0..<500000
+            large.push(eight(long(i)))
+        total += large[round].b.d
+
+    println(total)

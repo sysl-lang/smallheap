@@ -177,12 +177,14 @@ chunk_ends()
 
     assert(held() <= 3000 * 240 + 2 * CHUNK, s"held ${held()}")
 
-    // 11 full chunks end in 16 bytes each.
-    val before = held()
+    // Each full chunk ended in one 16-byte block, so two of them are in two chunks. Cut from the
+    // chunk in use they would be side by side.
     val p = pool_alloc(16, 8)
+    val q = pool_alloc(16, 8)
 
-    assert_eq(held(), before)
+    assert(usize(p) + 16 != usize(q))
     pool_free(p, 16, 8)
+    pool_free(q, 16, 8)
 end chunk_ends
 
 // -- threads --------------------------------------------------------------------------------------
@@ -308,6 +310,55 @@ threads_that_end()
     // The second thread may cut what the first left uncut, and nothing after it needs more.
     assert(held() <= first + CHUNK, s"held $first after one thread and ${held()} after 501")
 
+private fill_and_empty(bad: *Atomic[int])
+    var at: [500]*u8 = [null; 500]
+
+    for i in 0..<500usize
+        at[i] = made(48, i)
+    for i in 0..<500usize
+        if !marked(at[i], 48, i) then bad.store(1)
+        pool_free(at[i], 48, 8)
+
+@test("a thread that ends holding a batch in reserve leaves that too")
+a_reserve_is_left()
+    for _ in 0..<200
+        assert(spawn(&fill_and_empty, &bad).unwrap().join())
+
+    assert_eq(bad.load(), 0)
+    assert(held() <= 2 * CHUNK, s"held ${held()}")
+
+// AddressSanitizer keeps freed blocks back, so its counts say nothing here.
+#if macos && !sanitize_address
+private struct ZoneStats
+    blocks: u32
+    size: usize
+    most: usize
+    room: usize
+
+private extern "malloc_zone_statistics" t_zone_stats(zone: *u8, out: *ZoneStats)
+
+private libc_blocks() -> u32
+    var s = ZoneStats(0, 0, 0, 0)
+
+    t_zone_stats(null, &s)
+    s.blocks
+
+@test("a thread that ends leaves nothing behind in libc's heap")
+nothing_left_in_libc()
+    for _ in 0..<50
+        assert(spawn(&fill_and_empty, &bad).unwrap().join())
+
+    val before = libc_blocks()
+
+    for _ in 0..<500
+        assert(spawn(&fill_and_empty, &bad).unwrap().join())
+
+    val after = libc_blocks()
+
+    assert(after < before + 100, s"$before blocks after 50 threads and $after after 550")
+end nothing_left_in_libc
+#endif
+
 private var out: Atomic[usize] = Atomic(0)
 
 private take_one(out: *Atomic[usize]) = out.store(usize(pool_alloc(64, 8)))
@@ -321,39 +372,49 @@ outlives_its_thread()
     // Each thread took one block. A chunk dropped with its thread would make this 300 chunks.
     assert(held() <= 2 * CHUNK, s"held ${held()}")
 
-// A key's destructor that allocates and frees, and asks to be run again until the system stops.
-private var late_key: Atomic[usize] = Atomic(0)
-private var late_runs: Atomic[int] = Atomic(0)
+// Two keys whose destructors allocate and free, and ask to be run again until the system stops. One
+// is made before the pool's own key and one after, so that one of them runs after the pool's
+// whichever order the system takes them in.
+private var early_key: usize = 0
+private var late_key: usize = 0
+private var end_runs: Atomic[int] = Atomic(0)
 
-private late(arg: *u8) -> unit
+private hang_on(k: usize)
+    val p = pool_alloc(32, 8)
+
+    ptr_cast[*usize](p)[0] = k
+    t_setspecific(k, p)
+
+private at_the_end(arg: *u8) -> unit
+    val k = ptr_cast[*usize](arg)[0]
     var at: [100]*u8 = [null; 100]
 
     for i in 0..<100usize
         at[i] = made(80, i)
     for i in 0..<100usize
-        if !marked(at[i], 80, i) then late_runs.store(-100000)
+        if !marked(at[i], 80, i) then end_runs.store(-100000)
         pool_free(at[i], 80, 8)
 
     pool_free(ptr_cast(usize(arg)), 32, 8)
-    late_runs.add(1)
-    t_setspecific(late_key.load(), pool_alloc(32, 8))
-end late
+    end_runs.add(1)
+    hang_on(k)
+end at_the_end
 
-private with_late(n: *Atomic[int])
-    t_setspecific(late_key.load(), pool_alloc(32, 8))
+private use_late(n: *Atomic[int])
+    hang_on(early_key)
+    hang_on(late_key)
 
 @test("a thread may allocate and free after its heap is gone")
 after_the_end()
-    var k: usize = 0
-
-    assert_eq(t_key_create(&k, &late), 0)
-    late_key.store(k)
+    assert_eq(t_key_create(&early_key, &at_the_end), 0)
+    pool_free(pool_alloc(32, 8), 32, 8)
+    assert_eq(t_key_create(&late_key, &at_the_end), 0)
 
     for _ in 0..<300
-        assert(spawn(&with_late, &late_runs).unwrap().join())
+        assert(spawn(&use_late, &end_runs).unwrap().join())
 
-    assert(late_runs.load() >= 300, s"ran ${late_runs.load()}")
-    // The last run's 32 bytes are leaked by the test itself.
+    assert(end_runs.load() >= 600, s"ran ${end_runs.load()}")
+    // The last runs' 32 bytes are leaked by the test itself.
     assert(held() <= 3 * CHUNK, s"held ${held()}")
 end after_the_end
 
@@ -370,6 +431,28 @@ private keep_busy(b: *Busy)
             at[i] = pool_alloc(200, 8)
         for i in 0..<900usize
             pool_free(at[i], 200, 8)
+
+private keep_marking(bad: *Atomic[int])
+    var at: [900]*u8 = [null; 900]
+
+    for round in 0..<300usize
+        for i in 0..<900usize
+            at[i] = made(200, i + round)
+        for i in 0..<900usize
+            if !marked(at[i], 200, i + round) then bad.store(1)
+            pool_free(at[i], 200, 8)
+
+@test("eight threads trading batches through the shared lists never share a live block")
+shared_lists_busy()
+    var all: [8]Thread
+
+    for i in 0..<8
+        all[i] = spawn(&keep_marking, &bad).unwrap()
+    for i in 0..<8
+        assert(all[i].join())
+
+    assert_eq(bad.load(), 0)
+    assert(held() <= 8 * (900 * 208 + 3 * CHUNK), s"held ${held()}")
 
 @test("a child forked while other threads use the shared lists can use them")
 forked()
@@ -419,9 +502,16 @@ private nothing(n: usize) -> *u8 = null
 private extern "malloc" t_malloc(n: usize) -> *u8
 private no_chunk(n: usize) -> *u8 = if n > 256 then null else t_malloc(n)
 
+#if !sanitize_address && !sanitize_thread
 // A call, so that the optimizer cannot leave out an allocation whose block is only compared.
 @noinline
 private huge() -> *u8 = pool_alloc(usize::Max - 64, 8)
+
+// A sanitizer's own malloc stops the program at such a size instead of answering null.
+@test("a size no machine has answers null")
+a_size_no_machine_has()
+    assert(huge() == null)
+#endif
 
 @test("out of memory answers null, and what was freed before is still handed out")
 out_of_memory()
@@ -429,7 +519,6 @@ out_of_memory()
     val was = source
 
     source = &nothing
-    assert(huge() == null)
 
     var n = 0
     var list: *Block = null
