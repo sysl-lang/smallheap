@@ -81,6 +81,11 @@ two cores, not to the allocator. `phases` holds 27% more memory at its peak. `sp
 slower, since each thread sets up a heap and gives it back. A program whose blocks are mostly larger
 than 256 bytes uses libc's heap for them and gains nothing.
 
+**A program with gigabytes of live boxes can get slower.** The sysl compiler compiling itself (about
+5 GB live) ran 10% fewer instructions with this heap and still took 4% more time, in each of six
+pairs. The same compiler was 7% faster on a 12,000-line program (0.4 GB). Measure a large program
+both ways before keeping it.
+
 ## Tests
 
 `sysl test .` runs 22: every size at every class edge, wide boundaries, live blocks checked byte by
