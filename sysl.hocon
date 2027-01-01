@@ -3,16 +3,15 @@
 // This is the block a *consumer* writes to reach this package:
 //
 //     dependencies {
-//       smallheap { git = "github.com/sysl-lang/smallheap", version = "0.1.0" }
+//       smallheap { git = "github.com/sysl-lang/smallheap", version = "0.1.1" }
 //     }
 
 package {
   name    = "smallheap"
-  version = "0.1.0"
+  version = "0.1.1"
 
-  // The compiler this was written and measured against. The free lists here depend on `free` being
-  // told a block's size and boundary.
-  sysl = "0.26.1"
+  // The first compiler that keeps the pair below in a program that imports nothing from here.
+  sysl = "0.27.0"
 
   // pthread keys, `posix_memalign`, and one lock from each system's C library.
   only_targets = ["aarch64-macos", "x86_64-macos", "aarch64-linux", "x86_64-linux"]

@@ -1,6 +1,5 @@
 // The pool's bad case: a peak of one size, dropped, then a peak of another. A list serves one size
 // only, so the first peak's memory is not there for the second.
-import sh.sysl.smallheap
 import sysl.buf.{Buf, buf}
 
 struct Four

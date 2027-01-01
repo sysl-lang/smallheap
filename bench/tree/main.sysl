@@ -1,5 +1,4 @@
 // Symbolic differentiation: builds and drops trees of two- and three-word boxes on one thread.
-import sh.sysl.smallheap
 
 enum Expr
     Num(n: long)

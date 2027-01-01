@@ -5,18 +5,13 @@ program makes comes from it, and no code that uses them changes.
 
 ```hocon
 dependencies {
-  smallheap { git = "github.com/sysl-lang/smallheap", version = "0.1.0" }
+  smallheap { git = "github.com/sysl-lang/smallheap", version = "0.1.1" }
 }
 ```
 
-```sysl
-import sh.sysl.smallheap
-```
-
 The package's manifest names its two functions as the program's `allocator`, so the dependency is
-what chooses the heap. The one `import`, in any file of the program, is what brings the functions into
-the build: under sysl 0.26.1 a program without it stops at the link, naming `smallheap_alloc`. A
-program that does not depend on this package keeps libc's `malloc` and `free`.
+what chooses the heap, and no file has to import anything. It needs sysl 0.27.0 or newer. A program
+that does not depend on this package keeps libc's `malloc` and `free`.
 
 A program has one heap, so this package cannot be used with another that names an allocator.
 

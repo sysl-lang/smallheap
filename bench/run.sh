@@ -15,7 +15,7 @@ echo "|---|---|---|---|---|---|"
 
 for name in ${*:-tree threads pipe text phases spawn}; do
     mkdir "$work/$name"
-    grep -v '^import sh.sysl.smallheap$' "$here/$name/main.sysl" > "$work/$name/main.sysl"
+    cp "$here/$name/main.sysl" "$work/$name/main.sysl"
     sed '/^dependencies/,$d' "$here/$name/sysl.hocon" > "$work/$name/sysl.hocon"
     (cd "$work/$name" && sysl build . --release -o "$work/$name.libc" > "$work/log" 2>&1) || { cat "$work/log"; exit 1; }
     (cd "$here/$name" && sysl build . --release -o "$work/$name.smallheap" > "$work/log" 2>&1) || { cat "$work/log"; exit 1; }

@@ -1,6 +1,5 @@
 // Threads that end almost at once: each makes one box. A thread's first box gives it a heap, and its
 // end gives that heap back, so this is the pool's worst case for time.
-import sh.sysl.smallheap
 import sysl.threads.scope
 
 @noinline

@@ -1,5 +1,4 @@
 // One thread makes every box and another drops every box: chains of 100 through a channel.
-import sh.sysl.smallheap
 import sysl.threads.{Channel, channel, scope}
 
 struct Node

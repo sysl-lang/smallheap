@@ -1,7 +1,6 @@
 // A library a C program links, whose boxes come from the pool: `host/run.sh` builds it both ways.
 module host
 
-import sh.sysl.smallheap
 import sh.sysl.smallheap.held
 
 private enum Tree

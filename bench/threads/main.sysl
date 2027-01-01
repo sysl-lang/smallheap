@@ -1,5 +1,4 @@
 // The tree benchmark on eight threads at once, each with trees of its own.
-import sh.sysl.smallheap
 import sysl.threads.scope
 
 enum Expr
